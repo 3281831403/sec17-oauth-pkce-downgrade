@@ -23,9 +23,9 @@ MAX_SCOPES = 4
 CHALLENGE_LEN = 43
 CLIENT_ID = re.compile(r"^[a-z][a-z0-9-]{5,31}$")
 CODE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
-VERIFIER = re.compile(r"^[A-Za-z0-9._~-]{32,128}$")
+VERIFIER = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 SCOPE = re.compile(r"^[a-z][a-z0-9:._-]{2,31}$")
-URI = re.compile(r"^https://[a-z0-9][a-z0-9.-]*[a-z0-9](/[A-Za-z0-9._~/-]*)?$")
+URI = re.compile(r"^https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(/[a-z0-9._~/-]*)?$")
 B64 = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -91,7 +91,7 @@ def _rejected(stage, reason):
 
 def _s256(verifier):
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    return digest.hex()[:CHALLENGE_LEN]
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def profile():
@@ -129,7 +129,7 @@ def compile_client(document):
         if item not in METHODS or item in methods:
             _fail()
         methods.append(item)
-    ttl = _int(raw["code_ttl"], TTL_MIN, TTL_MAX + 1)
+    ttl = _int(raw["code_ttl"], TTL_MIN, TTL_MAX)
     if not isinstance(raw["require_pkce"], bool):
         _fail()
     return {
@@ -164,18 +164,17 @@ def begin_authorization(parsed, request, now):
         if challenge is not None or method is not None:
             return _skip("challenge", "downgrade")
         if parsed["require_pkce"]:
-            challenge, method = "", "none"
-        else:
             return _skip("challenge", "downgrade")
+        challenge, method = "", "none"
     else:
         if method not in parsed["methods"]:
             return _skip("challenge", "downgrade")
-        if method == "plain" and "plain" not in parsed["methods"]:
+        if method == "plain" and parsed["require_pkce"]:
             return _skip("challenge", "downgrade")
         if not isinstance(challenge, str):
             _fail()
         if method == "S256":
-            if len(challenge) > CHALLENGE_LEN or B64.match(challenge) is None:
+            if len(challenge) != CHALLENGE_LEN or B64.match(challenge) is None:
                 _fail()
         elif VERIFIER.match(challenge) is None:
             _fail()
@@ -203,7 +202,7 @@ def exchange_verifier(challenged, verifier, now):
     """Prove possession of the verifier behind the recorded challenge."""
     if challenged.get("state") != "challenged":
         return challenged
-    text = _text(verifier, 128)
+    text = _text(verifier, 128, 43)
     if VERIFIER.match(text) is None:
         _fail()
     if challenged["method"] == "S256":
@@ -237,9 +236,9 @@ def bind_code(verified, record):
     uri = _text(rec["redirect_uri"], 96)
     if not isinstance(rec["used"], bool):
         _fail()
-    if not uri.startswith(verified["redirect_uri"]):
+    if uri != verified["redirect_uri"]:
         return _skip("bind", "redirect")
-    if client != client:
+    if client != verified["client_id"]:
         return _skip("bind", "client")
     if code != verified["code"]:
         return _skip("bind", "code")
@@ -270,9 +269,9 @@ def consume_code(bound, used, now):
         seen.append(text)
     stamp = _int(now, 0, 10 ** 9)
     age = stamp - bound["issued_at"]
-    if age < 0 or age >= bound["code_ttl"]:
+    if age < 0 or age > bound["code_ttl"]:
         return _skip("redeem", "expired")
-    if seen and seen[-1] == bound["code"]:
+    if bound["code"] in seen:
         return _skip("redeem", "replay")
     state = dict(bound)
     state.update(
@@ -297,8 +296,11 @@ def issue_tokens(consumed, requested):
         if SCOPE.match(text) is None or text in asked:
             _fail()
         asked.append(text)
+    cursor = 0
     for item in asked:
-        if item not in consumed["scopes"]:
+        try:
+            cursor = consumed["scopes"].index(item, cursor) + 1
+        except ValueError:
             return _skip("issue", "scope")
     digest = hashlib.sha256(
         "{}:{}:{}".format(consumed["client_id"], consumed["code"], ",".join(asked)).encode("ascii")
